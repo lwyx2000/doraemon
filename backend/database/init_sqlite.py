@@ -141,6 +141,17 @@ BIZ_TABLES = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS biz_manual_accounts (
+        id               TEXT PRIMARY KEY,
+        fk_user          INTEGER NOT NULL,
+        name             TEXT NOT NULL,
+        broker           TEXT DEFAULT '',
+        remark           TEXT DEFAULT '',
+        created_at       TEXT,
+        updated_at       TEXT
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS biz_holding_snapshots (
         id                 TEXT PRIMARY KEY,
         fk_user            INTEGER NOT NULL,
@@ -460,6 +471,7 @@ BIZ_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_biz_terminal_users ON biz_terminals(fk_user)",
     "CREATE INDEX IF NOT EXISTS idx_biz_brokers_terminal ON biz_brokers(fk_terminal)",
     "CREATE INDEX IF NOT EXISTS idx_biz_acctname_users ON biz_account_names(fk_user)",
+    "CREATE INDEX IF NOT EXISTS idx_biz_manualacct_users ON biz_manual_accounts(fk_user)",
     "CREATE INDEX IF NOT EXISTS idx_biz_snap_users ON biz_holding_snapshots(fk_user)",
     "CREATE INDEX IF NOT EXISTS idx_biz_settle_user_date ON biz_settlements(fk_user, trade_date)",
     "CREATE INDEX IF NOT EXISTS idx_biz_settle_user_code ON biz_settlements(fk_user, code)",

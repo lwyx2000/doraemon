@@ -519,6 +519,71 @@ def delete_holding(user_id: str, holding_id: str) -> bool:
     return True
 
 
+def count_account_holdings(user_id: str, account: str) -> int:
+    """某资金账号下的持仓条数（自定义账号删除前校验用）。"""
+    acc = (account or "").strip()
+    if not acc:
+        return 0
+    return sum(1 for h in _load_holdings(user_id) if (h.get("broker_account") or "") == acc)
+
+
+def add_manual_holding(user_id: str, fields: dict) -> dict:
+    """自定义账号手工新增一条持仓（来源标记 biz='manual'）。
+
+    与外部上传共用 biz_holdings，因此汇总 / 当前持仓 / 集中度 / 权重
+    全部口径自动包含；同一账号内 code+type 已存在时抛 ``ValueError('duplicate')``，
+    避免同一标的被加成两行（改数量请走编辑接口）。
+    """
+    account = str(fields.get("account") or "").strip()
+    code = str(fields.get("code") or "").strip()
+    name = str(fields.get("name") or "").strip()
+    htype = str(fields.get("type") or "").strip() or "stock"
+    quantity = _safe_float(fields.get("quantity"))
+    cost_price = _safe_float(fields.get("cost_price"))
+    if not account or not code or not name:
+        raise ValueError("invalid")
+    if quantity is None or quantity <= 0 or cost_price is None or cost_price < 0:
+        raise ValueError("invalid")
+
+    digits = _digits(code)
+    for h in _load_holdings(user_id):
+        if (h.get("broker_account") or "") != account:
+            continue
+        if _digits(h["code"]) == digits and h["type"] == htype:
+            raise ValueError("duplicate")
+
+    now = _now_iso()
+    item = {
+        "id": str(uuid.uuid4()), "code": code, "name": name, "type": htype,
+        "broker": str(fields.get("broker") or "").strip(),
+        "account": "", "broker_account": account,
+        "quantity": quantity, "cost_price": cost_price,
+        "manual_price": _safe_float(fields.get("manual_price")),
+        "stop_loss_pct": None, "take_profit_pct": None,
+        "open_date": str(fields.get("open_date") or "") or None,
+        "currency": str(fields.get("currency") or "CNY"),
+        "created_at": now, "updated_at": now,
+        "biz": "manual", "raw": None,
+    }
+    _save_holding(user_id, item)
+    return item
+
+
+def delete_manual_holding(user_id: str, hold_id: str) -> bool:
+    """硬删除自定义账号的手工持仓（仅 biz='manual' 的行，避免误删券商数据）。"""
+    target = next((h for h in _load_holdings(user_id) if h["id"] == hold_id), None)
+    if target is None or (target.get("biz") or "") != "manual":
+        return False
+    if USE_MOCK_DATA:
+        mock = _mock_holdings.setdefault(user_id, [])
+        mock[:] = [h for h in mock if h["id"] != hold_id]
+        return True
+    _ensure_tables()
+    db = get_biz_db()
+    db.execute("DELETE FROM biz_holdings WHERE id = ? AND fk_user = ?", [hold_id, user_id])
+    return True
+
+
 def get_holdings_archive(user_id: str, hold_id: str | None = None) -> list[dict]:
     """覆盖更新前的持仓旧行快照（biz_holdings_history）：按归档时间倒序。
 

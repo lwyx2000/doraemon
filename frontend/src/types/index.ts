@@ -1144,6 +1144,17 @@ export interface AccountName {
   updated_at: string
 }
 
+// 自定义账号（手工维护的资金账号，不依赖券商客户端上传）
+export interface CustomAccount {
+  id: string
+  name: string
+  broker: string
+  remark: string
+  holding_count?: number
+  created_at: string
+  updated_at: string
+}
+
 export interface HoldingSnapshot {
   id: string
   snap_date: string

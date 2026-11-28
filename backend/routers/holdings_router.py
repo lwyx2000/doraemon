@@ -11,17 +11,29 @@ from models import (
     HoldingImportRequest,
     HoldingUpdate,
     HoldingUploadRequest,
+    ManualAccountRequest,
+    ManualHoldingRequest,
 )
 from services.holdings_service import (
     HOLDING_TYPES,
+    add_manual_holding,
     build_holdings_view,
+    count_account_holdings,
     delete_holding,
+    delete_manual_holding,
     get_holding_history,
     get_holdings_archive,
     get_snapshots,
     import_holdings,
     take_snapshot,
     update_holding,
+)
+from services.manual_account_service import (
+    create_manual_account,
+    delete_manual_account,
+    ensure_manual_account,
+    find_by_id as find_manual_account,
+    list_manual_accounts,
 )
 from services.external_upload_service import split_by_account, resolve_groups
 from services.import_log_service import add_import_log
@@ -49,6 +61,77 @@ def list_holdings(
         broker_account_filter=broker_account, force_quotes=bool(refresh),
     )
     return ApiResponse(data=data)
+
+
+@router.get("/custom-accounts", response_model=ApiResponse[list[dict]])
+def list_custom_accounts(user_id: str = Depends(get_current_user)):
+    """自定义账号（手工维护）列表，附带各自持仓条数。"""
+    accounts = list_manual_accounts(user_id)
+    for a in accounts:
+        a["holding_count"] = count_account_holdings(user_id, a["name"])
+    return ApiResponse(data=accounts)
+
+
+@router.post("/custom-accounts", response_model=ApiResponse[dict])
+def create_custom_account(
+    body: ManualAccountRequest,
+    user_id: str = Depends(get_current_user),
+):
+    """新建自定义账号；同名或空名返回 409。"""
+    item = create_manual_account(user_id, body.name, body.broker or "", body.remark or "")
+    if item is None:
+        raise HTTPException(status_code=409, detail="账号名不能为空，或已存在同名账号")
+    return ApiResponse(data={**item, "holding_count": 0})
+
+
+@router.delete("/custom-accounts/{account_id}", response_model=ApiResponse[dict])
+def remove_custom_account(
+    account_id: str,
+    user_id: str = Depends(get_current_user),
+):
+    """删除自定义账号；账号下仍有持仓数据时拒绝（先移除数据，避免误删记录）。"""
+    acc = find_manual_account(user_id, account_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="自定义账号不存在")
+    n = count_account_holdings(user_id, acc["name"])
+    if n:
+        raise HTTPException(status_code=409,
+                            detail=f"该账号下还有 {n} 条持仓数据，请先移除数据再删除账号")
+    if not delete_manual_account(user_id, account_id):
+        raise HTTPException(status_code=404, detail="自定义账号不存在")
+    return ApiResponse(data={"deleted": True})
+
+
+@router.post("/manual", response_model=ApiResponse[dict])
+def add_manual_holding_endpoint(
+    body: ManualHoldingRequest,
+    user_id: str = Depends(get_current_user),
+):
+    """自定义账号手工新增一条持仓（账号不存在时自动创建）。"""
+    acc = ensure_manual_account(user_id, body.account, body.broker or "")
+    fields = body.model_dump()
+    if not fields.get("broker"):
+        fields["broker"] = acc.get("broker") or ""
+    try:
+        item = add_manual_holding(user_id, fields)
+    except ValueError as e:
+        if str(e) == "duplicate":
+            raise HTTPException(status_code=409,
+                                detail="该账号已有同一标的，请直接在下方列表编辑数量/成本") from e
+        raise HTTPException(status_code=422,
+                            detail="请填写账号、代码、名称，且数量 > 0、成本价 ≥ 0") from e
+    return ApiResponse(data=item)
+
+
+@router.delete("/manual/{holding_id}", response_model=ApiResponse[dict])
+def remove_manual_holding_endpoint(
+    holding_id: str,
+    user_id: str = Depends(get_current_user),
+):
+    """硬删除自定义账号的手工持仓（券商上传的数据不允许走这里）。"""
+    if not delete_manual_holding(user_id, holding_id):
+        raise HTTPException(status_code=404, detail="手工持仓不存在（仅自定义账号录入的数据可删除）")
+    return ApiResponse(data={"deleted": True})
 
 
 @router.get("/history", response_model=ApiResponse[list[dict]])

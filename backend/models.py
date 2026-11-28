@@ -81,6 +81,27 @@ class AccountNameRequest(BaseModel):
     name: str
 
 
+class ManualAccountRequest(BaseModel):
+    """自定义账号（手工维护的资金账号）。"""
+    name: str
+    broker: Optional[str] = ""
+    remark: Optional[str] = ""
+
+
+class ManualHoldingRequest(BaseModel):
+    """自定义账号手工新增持仓条目。"""
+    account: str
+    code: str
+    name: str
+    type: str = "stock"
+    quantity: float
+    cost_price: float
+    manual_price: Optional[float] = None
+    broker: Optional[str] = ""
+    open_date: Optional[str] = None
+    currency: Optional[str] = "CNY"
+
+
 # ============================================================
 # Market Data
 # ============================================================

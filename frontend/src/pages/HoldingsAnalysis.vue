@@ -13,7 +13,7 @@ import { CloudUploadOutline, RefreshOutline, CameraOutline, ClipboardOutline, Se
 import { useAsyncData } from '../composables/useApi'
 import { api } from '../utils/api'
 import { useAuth } from '../composables/useAuth'
-import type { Holding, HoldingsView, HoldingSnapshot, HoldingSummary, Terminal, Broker, AccountName, HoldingHistory, ImportLog, ExternalOverview, ExternalTrade, ExternalOrder, ExternalBalance, ExternalSettlement } from '../types'
+import type { Holding, HoldingsView, HoldingSnapshot, HoldingSummary, Terminal, Broker, AccountName, CustomAccount, HoldingHistory, ImportLog, ExternalOverview, ExternalTrade, ExternalOrder, ExternalBalance, ExternalSettlement } from '../types'
 import PageHeader from '../components/PageHeader.vue'
 import DataPanel from '../components/DataPanel.vue'
 import LoadingState from '../components/LoadingState.vue'
@@ -95,7 +95,9 @@ const accountDataLoading = ref(false)
 const accountOptions = computed(() => {
   const fromOverview = (externalOverview.value?.accounts ?? []).map(a => a.account)
   const fromHoldings = (view.value?.items ?? []).map(i => i.broker_account || '未分组')
-  const all = [...new Set([...fromOverview, ...fromHoldings].filter(Boolean))]
+  // 自定义账号即使还没加数据也要能选中（否则新建完账号看不到入口）
+  const fromCustom = customAccounts.value.map(a => a.name)
+  const all = [...new Set([...fromOverview, ...fromHoldings, ...fromCustom].filter(Boolean))]
   return all.map(a => ({ label: a === '未分组' ? '未分组（旧数据）' : a, value: a }))
 })
 const accountCards = computed(() => externalOverview.value?.accounts ?? [])
@@ -293,7 +295,16 @@ async function loadAccountNames() {
     accountNames.value = []
   }
 }
-onMounted(() => { refresh(); refreshSnapshots(); refreshHistory(); loadTerminals(); loadAccountNames(); refreshAccountData() })
+// 自定义账号（手工维护）：不需要券商客户端上传，自己建账号、自己加数据
+const customAccounts = ref<CustomAccount[]>([])
+async function loadCustomAccounts() {
+  try {
+    customAccounts.value = await api.getCustomAccounts()
+  } catch {
+    customAccounts.value = []
+  }
+}
+onMounted(() => { refresh(); refreshSnapshots(); refreshHistory(); loadTerminals(); loadAccountNames(); refreshAccountData(); loadCustomAccounts() })
 
 // 展平所有券商（跨终端），用于编辑弹窗 / 导入下拉
 const allBrokers = computed<Broker[]>(() =>
@@ -418,13 +429,23 @@ const accountSummaryRows = computed(() => {
   const rows = aggregateBy(view.value?.items ?? [], i => i.broker_account || '未分组',
     k => (k === '未分组' ? '未分组（旧数据）' : k))
   const byAcc = new Map((externalOverview.value?.accounts ?? []).map(a => [a.account, a]))
+  const customBroker = new Map(customAccounts.value.map(a => [a.name, a.broker]))
+  // 自定义账号即便还没录数据也列出来，方便直接往里加数据
+  const seen = new Set(rows.map(r => r.key))
+  for (const a of customAccounts.value) {
+    if (!a.name || seen.has(a.name)) continue
+    rows.push({
+      key: a.name, label: a.name, count: 0, cost: 0, mv: 0,
+      pnl: 0, daily: 0, pnl_pct: null, weight: 0,
+    })
+  }
   return rows.map((r) => {
     const a = byAcc.get(r.key)
     const bal = a?.balance ?? null
     const num = (k: string) => (typeof bal?.[k] === 'number' ? (bal[k] as number) : null)
     return {
       ...r,
-      broker: a?.broker ?? '',
+      broker: a?.broker ?? customBroker.get(r.key) ?? '',
       total_asset: num('total_asset'),
       available: num('available'),
       trade_count: a?.trade_count ?? 0,
@@ -540,6 +561,231 @@ const accountSummaryColumns = [
   { title: '最后同步', key: 'last_data_at', width: 112, render: (r: any) => fmtTime(r.last_data_at) },
 ]
 const accountSummaryScrollX = accountSummaryColumns.reduce((s, c: any) => s + (c.width ?? 100), 0)
+
+// ============================================================
+// 自定义账号（手工维护）
+// 不依赖券商客户端上传：自己建账号、自己加数据，数据同样进汇总口径。
+// ============================================================
+interface CustomAccountRow extends CustomAccount {
+  count: number
+  mv: number
+  pnl: number
+}
+
+const customAccountRows = computed<CustomAccountRow[]>(() =>
+  customAccounts.value.map((a) => {
+    const items = (view.value?.items ?? []).filter(i => (i.broker_account || '') === a.name)
+    return {
+      ...a,
+      count: items.length,
+      mv: items.reduce((s, i) => s + (i.market_value ?? i.client_market_value ?? 0), 0),
+      pnl: items.reduce((s, i) => s + (i.pnl ?? 0), 0),
+    }
+  }),
+)
+
+const customAccountColumns: DataTableColumns<CustomAccountRow> = [
+  { title: '账号', key: 'name', minWidth: 150, render: r => h('span', { class: 'mono' }, r.name) },
+  {
+    title: '券商', key: 'broker', width: 110,
+    render: r => h('span', { style: { color: isBrokerUnknown(r.broker, r.name) ? 'var(--text-muted)' : undefined } },
+      brokerName(r.broker, r.name)),
+  },
+  { title: '标的数', key: 'count', width: 80, align: 'right', sorter: (a, b) => a.count - b.count },
+  {
+    title: '市值', key: 'mv', width: 120, align: 'right', sorter: (a, b) => a.mv - b.mv,
+    render: r => h('span', { class: 'mono' }, fmtMoney(r.mv)),
+  },
+  {
+    title: '浮动盈亏', key: 'pnl', width: 120, align: 'right', sorter: (a, b) => a.pnl - b.pnl,
+    render: r => h('span', { class: 'mono', style: { color: pnlColor(r.pnl), fontWeight: 600 } }, fmtMoney(r.pnl)),
+  },
+  {
+    title: '操作', key: 'actions', width: 230,
+    render: r => h('div', { class: 'row-actions' }, [
+      h(NButton, { size: 'tiny', type: 'primary', secondary: true, onClick: () => openManualItem(r.name) },
+        { default: () => '加数据' }),
+      h(NButton, {
+        size: 'tiny', text: true, type: 'primary',
+        onClick: () => { selectedBrokerAccount.value = r.name; activeTab.value = 'current' },
+      }, { default: () => '看持仓' }),
+      h(NButton, { size: 'tiny', text: true, type: 'error', onClick: () => removeCustomAccount(r) },
+        { default: () => '删除账号' }),
+    ]),
+  },
+]
+
+const showCustomAccountModal = ref(false)
+const customAccountSaving = ref(false)
+const customAccountForm = reactive({ name: '', broker: '', remark: '' })
+
+function openCustomAccountModal() {
+  Object.assign(customAccountForm, { name: '', broker: '', remark: '' })
+  showCustomAccountModal.value = true
+}
+
+async function submitCustomAccount() {
+  const name = customAccountForm.name.trim()
+  if (!name) { message.warning('请输入账号名称'); return }
+  customAccountSaving.value = true
+  try {
+    await api.createCustomAccount({
+      name,
+      broker: customAccountForm.broker.trim(),
+      remark: customAccountForm.remark.trim(),
+    })
+    message.success('账号已创建，接着录入数据')
+    showCustomAccountModal.value = false
+    await loadCustomAccounts()
+    openManualItem(name)
+  } catch (e: any) {
+    message.error(e?.data?.detail || e?.message || '创建失败')
+  } finally {
+    customAccountSaving.value = false
+  }
+}
+
+function removeCustomAccount(row: CustomAccountRow) {
+  if (row.count) {
+    dialog.warning({
+      title: '账号下还有数据',
+      content: `「${row.name}」下还有 ${row.count} 条数据，请先点「加数据」把数据移除，再删除账号。`,
+      positiveText: '知道了',
+    })
+    return
+  }
+  dialog.warning({
+    title: '删除自定义账号',
+    content: `确定删除自定义账号「${row.name}」？仅删除账号本身，不影响券商上传的其它账号。`,
+    positiveText: '删除',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        await api.deleteCustomAccount(row.id)
+        message.success('账号已删除')
+        if (selectedBrokerAccount.value === row.name) selectedBrokerAccount.value = ''
+        await loadCustomAccounts()
+      } catch (e: any) {
+        message.error(e?.data?.detail || e?.message || '删除失败')
+      }
+    },
+  })
+}
+
+// ---- 手工数据录入 ----
+const showManualItemModal = ref(false)
+const manualItemSaving = ref(false)
+const manualItemEditingId = ref('')
+const manualItemForm = reactive({
+  account: '', code: '', name: '', type: 'stock',
+  quantity: null as number | null,
+  cost_price: null as number | null,
+  manual_price: null as number | null,
+})
+const manualTypeOptions = Object.entries(TYPE_LABELS).map(([value, label]) => ({ label, value }))
+
+const manualItems = computed<Holding[]>(() =>
+  (view.value?.items ?? []).filter(i => (i.broker_account || '') === manualItemForm.account),
+)
+const manualItemColumns: DataTableColumns<Holding> = [
+  { title: '代码', key: 'code', width: 92, render: r => h('span', { class: 'mono' }, r.code) },
+  { title: '名称', key: 'name', minWidth: 110 },
+  { title: '品种', key: 'type', width: 92, render: r => TYPE_LABELS[r.type] ?? r.type },
+  { title: '数量', key: 'quantity', width: 90, align: 'right', render: r => h('span', { class: 'mono' }, fmtNum(r.quantity)) },
+  { title: '成本价', key: 'cost_price', width: 100, align: 'right', render: r => h('span', { class: 'mono' }, fmtNum(r.cost_price, 3)) },
+  {
+    title: '现价', key: 'price', width: 100, align: 'right',
+    render: r => h('span', { class: 'mono' }, r.price == null ? '—' : fmtNum(r.price, 3)),
+  },
+  {
+    title: '来源', key: 'biz', width: 88,
+    render: r => (r.biz === 'manual'
+      ? h('span', { style: { color: 'var(--color-primary)' } }, '手工')
+      : h('span', { style: { color: 'var(--text-muted)' } }, '券商上传')),
+  },
+  {
+    title: '操作', key: 'actions', width: 120,
+    render: r => (r.biz === 'manual'
+      ? h('div', { class: 'row-actions' }, [
+        h(NButton, { size: 'tiny', text: true, type: 'primary', onClick: () => editManualItem(r) },
+          { default: () => '编辑' }),
+        h(NButton, { size: 'tiny', text: true, type: 'error', onClick: () => removeManualItem(r) },
+          { default: () => '移除' }),
+      ])
+      : h('span', { style: { color: 'var(--text-muted)' } }, '—')),
+  },
+]
+
+function openManualItem(account: string) {
+  manualItemEditingId.value = ''
+  Object.assign(manualItemForm, {
+    account, code: '', name: '', type: 'stock',
+    quantity: null, cost_price: null, manual_price: null,
+  })
+  showManualItemModal.value = true
+}
+
+function editManualItem(row: Holding) {
+  manualItemEditingId.value = row.id
+  Object.assign(manualItemForm, {
+    account: row.broker_account || manualItemForm.account,
+    code: row.code, name: row.name, type: row.type,
+    quantity: row.quantity, cost_price: row.cost_price,
+    manual_price: row.manual_price ?? null,
+  })
+}
+
+async function submitManualItem() {
+  const f = manualItemForm
+  if (!f.code.trim() || !f.name.trim()) { message.warning('请填写代码与名称'); return }
+  if (f.quantity == null || f.quantity <= 0) { message.warning('数量需大于 0'); return }
+  if (f.cost_price == null || f.cost_price < 0) { message.warning('请填写成本价'); return }
+  manualItemSaving.value = true
+  try {
+    if (manualItemEditingId.value) {
+      await api.updateHolding(manualItemEditingId.value, {
+        name: f.name.trim(), quantity: f.quantity,
+        cost_price: f.cost_price, manual_price: f.manual_price,
+      })
+      message.success('已更新')
+    } else {
+      await api.addManualHolding({
+        account: f.account, code: f.code.trim(), name: f.name.trim(), type: f.type,
+        quantity: f.quantity, cost_price: f.cost_price, manual_price: f.manual_price,
+        broker: customAccounts.value.find(a => a.name === f.account)?.broker || '',
+      })
+      message.success('已添加，可继续录入下一条')
+    }
+    manualItemEditingId.value = ''
+    Object.assign(manualItemForm, { code: '', name: '', type: 'stock', quantity: null, cost_price: null, manual_price: null })
+    refresh()
+    loadCustomAccounts()
+  } catch (e: any) {
+    message.error(e?.data?.detail || e?.message || '保存失败')
+  } finally {
+    manualItemSaving.value = false
+  }
+}
+
+function removeManualItem(row: Holding) {
+  dialog.warning({
+    title: '移除手工数据',
+    content: `确定从「${row.broker_account}」移除 ${row.name}（${row.code}）？只删除这条手工录入记录，不进历史持仓。`,
+    positiveText: '移除',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        await api.deleteManualHolding(row.id)
+        message.success('已移除')
+        refresh()
+        loadCustomAccounts()
+      } catch (e: any) {
+        message.error(e?.data?.detail || e?.message || '移除失败')
+      }
+    },
+  })
+}
+
 
 const typeSummaryColumns = [
   {
@@ -1946,6 +2192,27 @@ watch(activeTab, (tab) => {
               <div v-if="!accountSummaryRows.length" class="history-empty">暂无持仓数据</div>
             </DataPanel>
 
+            <!-- 自定义账号：手工维护，自己建账号、自己加数据 -->
+            <DataPanel title="自定义账号（手工维护）">
+              <template #actions>
+                <span class="panel-hint">不依赖券商客户端上传；账号与数据都由自己录入，同样进入上面的汇总口径</span>
+                <n-button size="small" type="primary" @click="openCustomAccountModal">新建自定义账号</n-button>
+              </template>
+              <n-data-table
+                v-if="customAccountRows.length"
+                :columns="customAccountColumns"
+                :data="customAccountRows"
+                :row-key="(row: CustomAccountRow) => row.id"
+                :bordered="false"
+                :single-line="false"
+                size="small"
+                :scroll-x="820"
+              />
+              <div v-else class="history-empty">
+                还没有自定义账号：点右上「新建自定义账号」，建好后即可手工录入持仓数据
+              </div>
+            </DataPanel>
+
             <!-- 全部持仓：按标的跨资金账号合并，展示每一只标的 -->
             <DataPanel title="全部持仓（按标的汇总）">
               <template #actions>
@@ -2674,6 +2941,89 @@ watch(activeTab, (tab) => {
       </template>
     </n-modal>
 
+    <!-- 新建自定义账号 -->
+    <n-modal v-model:show="showCustomAccountModal" preset="card" title="新建自定义账号" style="width: 460px; max-width: 92vw;" :bordered="false">
+      <div class="edit-form">
+        <div class="edit-field">
+          <label>账号名称（唯一，作为资金账号标识）</label>
+          <n-input v-model:value="customAccountForm.name" placeholder="如 手工账户 / 家庭账户 / 模拟盘" clearable @keyup.enter="submitCustomAccount" />
+        </div>
+        <div class="edit-field">
+          <label>券商 / 来源（可选）</label>
+          <n-input v-model:value="customAccountForm.broker" placeholder="如 自定义 / 现金理财，留空显示未标注券商" clearable />
+        </div>
+        <div class="edit-field">
+          <label>备注（可选）</label>
+          <n-input v-model:value="customAccountForm.remark" placeholder="用途说明" clearable />
+        </div>
+        <div class="panel-hint">该账号与券商上传的账号互不干扰；数据只写进你自己的库，不会回传到券商。</div>
+      </div>
+      <template #footer>
+        <div class="modal-footer">
+          <n-button size="small" @click="showCustomAccountModal = false">取消</n-button>
+          <n-button size="small" type="primary" :loading="customAccountSaving" @click="submitCustomAccount">创建并录入数据</n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- 自定义账号：手工录入 / 编辑数据 -->
+    <n-modal
+      v-model:show="showManualItemModal"
+      preset="card"
+      :title="`手工数据：${manualItemForm.account}`"
+      style="width: 880px; max-width: 96vw;"
+      :bordered="false"
+    >
+      <div class="manual-form-grid">
+        <div class="edit-field">
+          <label>代码</label>
+          <n-input v-model:value="manualItemForm.code" placeholder="如 600519 / 510300" clearable :disabled="!!manualItemEditingId" />
+        </div>
+        <div class="edit-field">
+          <label>名称</label>
+          <n-input v-model:value="manualItemForm.name" placeholder="如 贵州茅台" clearable />
+        </div>
+        <div class="edit-field">
+          <label>品种</label>
+          <n-select v-model:value="manualItemForm.type" :options="manualTypeOptions" :disabled="!!manualItemEditingId" />
+        </div>
+        <div class="edit-field">
+          <label>数量</label>
+          <n-input-number v-model:value="manualItemForm.quantity" :show-button="false" :min="0" placeholder="股 / 份 / 张" style="width: 100%;" />
+        </div>
+        <div class="edit-field">
+          <label>成本价</label>
+          <n-input-number v-model:value="manualItemForm.cost_price" :show-button="false" :precision="4" :min="0" placeholder="买入均价" style="width: 100%;" />
+        </div>
+        <div class="edit-field">
+          <label>现价（可选，留空自动取行情）</label>
+          <n-input-number v-model:value="manualItemForm.manual_price" :show-button="false" :precision="4" placeholder="抓不到行情的品种手填" style="width: 100%;" />
+        </div>
+      </div>
+      <div class="history-summary" style="margin: 14px 0 6px;">
+        该账号已有 <b>{{ manualItems.length }}</b> 条数据（手工录入的可编辑 / 移除，券商上传的只读）
+      </div>
+      <n-data-table
+        :columns="manualItemColumns"
+        :data="manualItems"
+        :row-key="(row: Holding) => row.id"
+        :bordered="false"
+        :single-line="false"
+        size="small"
+        :scroll-x="760"
+        max-height="260"
+      />
+      <div v-if="!manualItems.length" class="history-empty">还没有数据，填写上面的表单点「保存」即可</div>
+      <template #footer>
+        <div class="modal-footer">
+          <n-button size="small" @click="showManualItemModal = false">关闭</n-button>
+          <n-button size="small" type="primary" :loading="manualItemSaving" @click="submitManualItem">
+            {{ manualItemEditingId ? '保存修改' : '保存' }}
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
+
     <!-- 编辑持仓弹窗 -->
     <n-modal v-model:show="showEditModal" preset="card" :title="`编辑持仓：${editForm.name}（${editForm.code}）`" style="width: 460px; max-width: 92vw;" :bordered="false">
       <div class="edit-form">
@@ -2917,6 +3267,10 @@ watch(activeTab, (tab) => {
 .edit-form { display: flex; flex-direction: column; gap: 12px; }
 .edit-field { display: flex; flex-direction: column; gap: 4px; }
 .edit-field label { font-size: 11px; font-weight: 700; color: var(--text-muted); }
+
+/* 自定义账号：手工录入表单双列排布 */
+.manual-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+@media (max-width: 640px) { .manual-form-grid { grid-template-columns: 1fr; } }
 
 /* 编辑弹窗：止损/止盈快捷预设 */
 .alert-input-row { display: flex; flex-direction: column; gap: 6px; }

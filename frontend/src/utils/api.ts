@@ -617,6 +617,36 @@ export const api = {
   deleteHolding: (id: string) =>
     request<{ deleted: boolean }>(`/api/v1/holdings/${id}`, undefined, { method: 'DELETE' }),
 
+  // ---- 自定义账号（手工维护，不依赖外部程序上传）----
+  getCustomAccounts: () =>
+    request<CustomAccount[]>('/api/v1/holdings/custom-accounts'),
+
+  createCustomAccount: (body: { name: string; broker?: string; remark?: string }) =>
+    request<CustomAccount>('/api/v1/holdings/custom-accounts', undefined, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deleteCustomAccount: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/holdings/custom-accounts/${id}`, undefined, {
+      method: 'DELETE',
+    }),
+
+  addManualHolding: (body: {
+    account: string; code: string; name: string; type: string
+    quantity: number; cost_price: number
+    manual_price?: number | null; broker?: string
+  }) =>
+    request<Holding>('/api/v1/holdings/manual', undefined, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deleteManualHolding: (id: string) =>
+    request<{ deleted: boolean }>(`/api/v1/holdings/manual/${id}`, undefined, {
+      method: 'DELETE',
+    }),
+
   getHoldingSnapshots: () =>
     request<HoldingSnapshot[]>('/api/v1/holdings/snapshots'),
 
@@ -1265,6 +1295,7 @@ import type {
   Terminal,
   Broker,
   AccountName,
+  CustomAccount,
   StrategyDef,
   SignalResult,
   TacticalSignal,
