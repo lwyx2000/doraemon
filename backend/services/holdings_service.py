@@ -13,6 +13,7 @@ import math
 import re
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -20,6 +21,7 @@ import requests
 
 from database.sqlite_connection import get_biz_db
 from core.config import USE_MOCK_DATA
+from services.akshare_client import akshare_api_get
 from services.akshare_client import akshare_request
 from services.akshare_client import get_session
 from services.external_upload_service import account_of, type_label
@@ -637,6 +639,58 @@ def _tencent_symbol(htype: str, code: str) -> Optional[str]:
     return None
 
 
+def _gateway_realtime_quote(htype: str, code: str) -> dict:
+    """单只标的向数据网关取实时快照：现价 + 昨收（/api/quote/realtime, source=auto）。
+
+    只负责 A 股 / 场内基金 —— 网关该接口按 A 股前缀规则推市场，可转债 /
+    逆回购代码前缀与 A 股不同，硬套会取到别的标的，宁可留空不冒充。
+    """
+    data = akshare_api_get(
+        "/api/quote/realtime",
+        {"code": _digits(code), "type": htype, "source": "auto"},
+        retries=3, timeout=8,
+    )
+    if not isinstance(data, dict):
+        return {}
+    price = _safe_float(data.get("latest_price"))
+    if price is None or price <= 0:
+        return {}
+    prev = _safe_float(data.get("pre_close"))
+    return {"price": price, "prev_close": prev if prev and prev > 0 else None}
+
+
+def _fetch_gateway_quotes(holdings: list[dict]) -> dict[str, dict]:
+    """数据网关实时报价（A股 / 场内基金），返回 {code: {price, prev_close}}。
+
+    并发逐只请求：网关内部自带东财→腾讯→新浪→TDX 容灾，比本地直连更稳；
+    任一标的失败不影响其它标的，上层继续按类型走腾讯 / 日线 / 天天基金兜底。
+    """
+    targets: dict[str, str] = {}
+    for h in holdings:
+        if h["type"] not in ("stock", "etf"):
+            continue
+        code = _digits(h["code"])
+        if not code or not code.isdigit() or code in targets:
+            continue
+        targets[code] = h["type"]
+    if not targets:
+        return {}
+
+    out: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {pool.submit(_gateway_realtime_quote, t, c): c for c, t in targets.items()}
+        for fut, code in futures.items():
+            try:
+                q = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Holdings] 网关报价失败 {code}: {exc}")
+                q = {}
+            if q:
+                out[code] = q
+    print(f"[Holdings] 网关实时报价 {len(out)}/{len(targets)} 只")
+    return out
+
+
 def _fetch_tencent_quotes(holdings: list[dict]) -> dict[str, dict]:
     """腾讯实时行情批量接口：现价(idx3)/昨收(idx4)。A股 GBK，港股 UTF-8。"""
     syms: dict[str, str] = {}  # tencent_symbol -> code
@@ -734,23 +788,35 @@ def _fetch_otc_fund_quote(code: str) -> dict:
         return {}
 
 
-def _fetch_quotes(holdings: list[dict]) -> dict[str, dict]:
-    """按类型逐标的取行情，合并为 {code: {price, prev_close}}。绝不虚构数据。"""
+def _fetch_quotes(holdings: list[dict], force: bool = False) -> dict[str, dict]:
+    """按类型逐标的取行情，合并为 {code: {price, prev_close}}。绝不虚构数据。
+
+    ``force=True`` 跳过 30s 缓存：页面刷新 / 手动刷新必须向数据网关重新取实时价，
+    否则刚上传的持仓或盘中变动会被上一轮缓存压住（用户可见的「刷新没反应」）。
+    """
     now = time.time()
-    if now - _QUOTE_CACHE["ts"] < _QUOTE_TTL and _QUOTE_CACHE["quotes"]:
+    codes = {_digits(h["code"]) for h in holdings}
+    cached_codes = _QUOTE_CACHE.get("codes") or set()
+    if (not force and now - _QUOTE_CACHE["ts"] < _QUOTE_TTL
+            and _QUOTE_CACHE["quotes"] and codes <= cached_codes):
         return _QUOTE_CACHE["quotes"]
 
     quotes: dict[str, dict] = {}
+    # ① 数据网关实时报价（A股 / 场内基金）：现价 + 昨收，当日盈亏由此计算
+    quotes.update(_fetch_gateway_quotes(holdings))
+
     by_type: dict[str, list[dict]] = {}
     for h in holdings:
         by_type.setdefault(h["type"], []).append(h)
 
-    # A股 / 场内基金 / 港股：腾讯批量实时，失败逐标的回退日线
-    tencent_types = [t for t in ("stock", "etf", "hk_stock") if t in by_type]
-    if tencent_types:
-        batch = [h for t in tencent_types for h in by_type[t]]
-        quotes.update(_fetch_tencent_quotes(batch))
-        for h in batch:
+    # ② 网关未覆盖（港股 / 批量失败）：腾讯批量实时，仍失败则逐标的回退日线
+    missing = [
+        h for h in holdings
+        if _digits(h["code"]) not in quotes and h["type"] in ("stock", "etf", "hk_stock")
+    ]
+    if missing:
+        quotes.update(_fetch_tencent_quotes(missing))
+        for h in missing:
             code = _digits(h["code"])
             q = quotes.get(code)
             if q and q.get("price") is not None:
@@ -759,22 +825,29 @@ def _fetch_quotes(holdings: list[dict]) -> dict[str, dict]:
             if fb.get("price") is not None:
                 quotes[code] = fb
 
-    # 期货：新浪日线
+    # 期货：新浪日线（网关已返回的标的不要覆盖）
     for h in by_type.get("future", []):
+        code = _digits(h["code"])
+        if code in quotes:
+            continue
         q = _fetch_future_quote(h["code"])
         if q.get("price") is not None:
-            quotes[_digits(h["code"])] = q
+            quotes[code] = q
 
-    # 场外基金：天天基金净值
+    # 场外基金：天天基金净值（网关已返回的标的不要覆盖）
     for h in by_type.get("fund_otc", []):
+        code = _digits(h["code"])
+        if code in quotes:
+            continue
         q = _fetch_otc_fund_quote(h["code"])
         if q.get("price") is not None:
-            quotes[_digits(h["code"])] = q
+            quotes[code] = q
 
     # 期权：无可用轻量源，依赖手动现价（不虚构）
 
     _QUOTE_CACHE["ts"] = now
     _QUOTE_CACHE["quotes"] = quotes
+    _QUOTE_CACHE["codes"] = codes
     return quotes
 
 
@@ -825,9 +898,10 @@ def build_holdings_view(
     account_filter: str | None = None,
     broker_account_filter: str | None = None,
     save_snapshot: bool = True,
+    force_quotes: bool = False,
 ) -> dict:
     holdings = _load_holdings(user_id)
-    quotes = {} if USE_MOCK_DATA else _fetch_quotes(holdings)
+    quotes = {} if USE_MOCK_DATA else _fetch_quotes(holdings, force=force_quotes)
     broker_names = _broker_name_map(user_id)
 
     items: list[dict] = []
@@ -1159,6 +1233,6 @@ def get_snapshots(user_id: str) -> list[dict]:
 
 def take_snapshot(user_id: str) -> Optional[dict]:
     """手动快照：重新计算盈亏后落一条当日快照。"""
-    view = build_holdings_view(user_id, save_snapshot=True)
+    view = build_holdings_view(user_id, save_snapshot=True, force_quotes=True)
     snaps = get_snapshots(user_id)
     return snaps[-1] if snaps else None

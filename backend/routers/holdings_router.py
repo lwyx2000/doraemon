@@ -36,15 +36,17 @@ def list_holdings(
     broker: str | None = None,
     account: str | None = None,
     broker_account: str | None = None,
+    refresh: int = 0,
     user_id: str = Depends(get_current_user),
 ):
     """持仓明细 + 行情盈亏 + 汇总统计，支持按类型/券商/子账户/资金账号过滤。
 
     2026-11-14 起 type 不再做白名单校验（外部程序会传 repo / bond_cb 等）。
+    ``refresh=1`` 跳过 30s 行情缓存，强制向数据网关重新取实时价（页面刷新用）。
     """
     data = build_holdings_view(
         user_id, type_filter=type, broker_filter=broker, account_filter=account,
-        broker_account_filter=broker_account,
+        broker_account_filter=broker_account, force_quotes=bool(refresh),
     )
     return ApiResponse(data=data)
 

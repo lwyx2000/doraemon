@@ -159,6 +159,17 @@ def akshare_api_get(
                 print(f"[AkShare Client] {path} 成功")
             return data
 
+        except requests.exceptions.HTTPError as exc:
+            # 网关多副本：部分副本缺路由返回 404，keep-alive 会「稳定命中」坏副本。
+            # 与 akshare_request 同源问题（2026-11-03 实测 /api/ak 404），这里同样
+            # 丢弃连接池强制重新握手，下一次尝试才可能落到健康副本。
+            status = getattr(exc.response, "status_code", None)
+            print(f"[AkShare Client] {path} HTTP {status} (attempt {attempt + 1}/{retries})")
+            if status in (404, 502, 503, 504):
+                try:
+                    get_session().close()
+                except Exception:
+                    pass
         except requests.exceptions.Timeout:
             print(f"[AkShare Client] {path} 超时 (attempt {attempt + 1}/{retries})")
         except requests.exceptions.ConnectionError as e:

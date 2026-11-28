@@ -8,7 +8,7 @@ import {
   NTabs, NTabPane, NCard, NAlert, NCollapse, NCollapseItem,
   useMessage, useDialog,
 } from 'naive-ui'
-import type { PaginationProps } from 'naive-ui'
+import type { DataTableColumns, PaginationProps } from 'naive-ui'
 import { CloudUploadOutline, RefreshOutline, CameraOutline, ClipboardOutline, SettingsOutline, FilterOutline, DocumentTextOutline } from '@vicons/ionicons5'
 import { useAsyncData } from '../composables/useApi'
 import { api } from '../utils/api'
@@ -73,7 +73,9 @@ function isBrokerUnknown(broker?: string | null, account?: string | null): boole
   return brokerName(broker, account) === '未标注券商'
 }
 
-const { data: view, loading, error, refresh } = useAsyncData<HoldingsView>(() => api.getHoldings())
+// 页面加载 / 刷新都强制取网关实时价（refresh=1 跳过 30s 行情缓存），
+// 保证汇总页的现价、当日盈亏是点下刷新这一刻的数据。
+const { data: view, loading, error, refresh } = useAsyncData<HoldingsView>(() => api.getHoldings(undefined, undefined, undefined, undefined, true))
 const { data: snapshots, refresh: refreshSnapshots } = useAsyncData<HoldingSnapshot[]>(() => api.getHoldingSnapshots())
 const { data: history, loading: historyLoading, refresh: refreshHistory } = useAsyncData<HoldingHistory[]>(() => api.getHoldingHistory())
 const activeTab = ref<'summary' | 'current' | 'history' | 'brokers' | 'imports' | 'ledger' | 'review' | 'data'>('summary')
@@ -556,6 +558,189 @@ const typeSummaryColumns = [
   { title: '占比', key: 'weight', width: 76, align: 'right' as const, sorter: (a: any, b: any) => a.weight - b.weight, render: (r: any) => h('span', { class: 'mono' }, `${fmtNum(r.weight, 1)}%`) },
 ]
 const typeSummaryScrollX = typeSummaryColumns.reduce((s, c: any) => s + (c.width ?? 100), 0)
+
+// ============================================================
+// 汇总页：全部持仓（按标的跨资金账号合并）
+// 一条标的一行，账号数可点开看每个资金账号的持仓；当日盈亏来自网关实时价。
+// ============================================================
+interface HoldingAccountRow {
+  account: string
+  brokers: string[]
+  quantity: number
+  totalCost: number
+  avgCost: number
+  marketValue: number | null
+  pnl: number | null
+  dailyPnl: number | null
+}
+interface HoldingTotalRow {
+  key: string
+  code: string
+  name: string
+  type: string
+  typeLabel: string
+  currency: string
+  accountCount: number
+  accounts: HoldingAccountRow[]
+  quantity: number
+  totalCost: number
+  avgCost: number
+  price: number | null
+  marketValue: number | null
+  pnl: number | null
+  pnlPct: number | null
+  dailyPnl: number | null
+  weight: number | null
+}
+
+// 有值就加总，全部缺失才返回 null（不拿 0 冒充真实盈亏）
+function sumAvailable(values: Array<number | null>): number | null {
+  let sum = 0
+  let hit = false
+  for (const v of values) {
+    if (v === null || v === undefined) continue
+    sum += v
+    hit = true
+  }
+  return hit ? sum : null
+}
+
+const holdingTotalRows = computed<HoldingTotalRow[]>(() => {
+  const items = view.value?.items ?? []
+  const totalMv = items.reduce((s, i) => s + (i.market_value ?? 0), 0)
+  const groups = new Map<string, Holding[]>()
+  for (const it of items) {
+    const k = `${it.type}|${it.code}`
+    const arr = groups.get(k) ?? []
+    arr.push(it)
+    groups.set(k, arr)
+  }
+  const rows: HoldingTotalRow[] = []
+  for (const [key, list] of groups) {
+    const first = list[0]
+    const accMap = new Map<string, Holding[]>()
+    for (const it of list) {
+      const acc = it.broker_account || '未分组'
+      const arr = accMap.get(acc) ?? []
+      arr.push(it)
+      accMap.set(acc, arr)
+    }
+    const accounts: HoldingAccountRow[] = [...accMap.entries()].map(([account, arr]) => {
+      const quantity = arr.reduce((s, i) => s + i.quantity, 0)
+      const totalCost = arr.reduce((s, i) => s + i.cost_price * i.quantity, 0)
+      return {
+        account,
+        brokers: [...new Set(arr.map(i => brokerName(i.broker, account)))],
+        quantity,
+        totalCost,
+        avgCost: quantity ? totalCost / quantity : 0,
+        marketValue: sumAvailable(arr.map(i => i.market_value)),
+        pnl: sumAvailable(arr.map(i => i.pnl)),
+        dailyPnl: sumAvailable(arr.map(i => i.daily_pnl)),
+      }
+    })
+    const quantity = accounts.reduce((s, a) => s + a.quantity, 0)
+    const totalCost = accounts.reduce((s, a) => s + a.totalCost, 0)
+    const marketValue = sumAvailable(accounts.map(a => a.marketValue))
+    const pnl = sumAvailable(accounts.map(a => a.pnl))
+    const dailyPnl = sumAvailable(accounts.map(a => a.dailyPnl))
+    rows.push({
+      key,
+      code: first.code,
+      name: first.name,
+      type: first.type,
+      typeLabel: first.type_label,
+      currency: first.currency,
+      accountCount: accounts.length,
+      accounts,
+      quantity,
+      totalCost,
+      avgCost: quantity ? totalCost / quantity : 0,
+      price: list.find(i => i.price !== null)?.price ?? null,
+      marketValue,
+      pnl,
+      pnlPct: pnl !== null && totalCost > 0 ? pnl / totalCost * 100 : null,
+      dailyPnl,
+      weight: marketValue !== null && totalMv > 0 ? marketValue / totalMv * 100 : null,
+    })
+  }
+  return rows
+})
+
+const holdingTotalTotals = computed(() => {
+  const rows = holdingTotalRows.value
+  return {
+    count: rows.length,
+    accountCount: new Set((view.value?.items ?? []).map(i => i.broker_account || '未分组')).size,
+    marketValue: rows.reduce((s, r) => s + (r.marketValue ?? 0), 0),
+    pnl: rows.reduce((s, r) => s + (r.pnl ?? 0), 0),
+    dailyPnl: rows.reduce((s, r) => s + (r.dailyPnl ?? 0), 0),
+  }
+})
+
+const showHoldingAccounts = ref(false)
+const holdingAccountsRow = ref<HoldingTotalRow | null>(null)
+function openHoldingAccounts(row: HoldingTotalRow) {
+  holdingAccountsRow.value = row
+  showHoldingAccounts.value = true
+}
+
+const holdingTotalColumns: DataTableColumns<HoldingTotalRow> = [
+  { title: '代码', key: 'code', width: 100, fixed: 'left', sorter: (a, b) => a.code.localeCompare(b.code), render: (r) => h('span', { class: 'mono' }, r.code) },
+  { title: '名称', key: 'name', minWidth: 130, fixed: 'left', sorter: (a, b) => a.name.localeCompare(b.name), render: (r) => h('span', { class: 'holding-name' }, r.name) },
+  {
+    title: '类型', key: 'type_label', width: 100,
+    render: (r) => {
+      const c = typeColor(r.type)
+      return h(NTag, { size: 'small', bordered: false, color: { color: c.bg, textColor: c.fg, borderColor: c.border } }, { default: () => r.typeLabel || r.type })
+    },
+  },
+  {
+    title: '账号数', key: 'accountCount', width: 96, align: 'right',
+    sorter: (a, b) => a.accountCount - b.accountCount,
+    render: (r) => h(NButton, {
+      size: 'small', text: true, type: 'primary', title: '点击查看持仓账号明细',
+      onClick: () => openHoldingAccounts(r),
+    }, { default: () => `${r.accountCount} 个` }),
+  },
+  { title: '数量', key: 'quantity', width: 110, align: 'right', sorter: (a, b) => a.quantity - b.quantity, render: (r) => h('span', { class: 'mono' }, fmtNum(r.quantity)) },
+  { title: '平均成本', key: 'avgCost', width: 110, align: 'right', sorter: (a, b) => a.avgCost - b.avgCost, render: (r) => h('span', { class: 'mono' }, fmtNum(r.avgCost, 3)) },
+  { title: '现价', key: 'price', width: 100, align: 'right', sorter: (a, b) => (a.price ?? -Infinity) - (b.price ?? -Infinity), render: (r) => h('span', { class: 'mono' }, fmtNum(r.price, 3)) },
+  {
+    title: '总市值', key: 'marketValue', width: 126, align: 'right',
+    sorter: (a, b) => (a.marketValue ?? -Infinity) - (b.marketValue ?? -Infinity),
+    defaultSortOrder: 'descend',
+    render: (r) => h('span', { class: 'mono' }, fmtMoney(r.marketValue)),
+  },
+  {
+    title: '浮动盈亏', key: 'pnl', width: 120, align: 'right', sorter: (a, b) => (a.pnl ?? -Infinity) - (b.pnl ?? -Infinity),
+    render: (r) => h('span', { class: 'mono', style: { color: pnlColor(r.pnl), fontWeight: 600 } }, fmtMoney(r.pnl)),
+  },
+  {
+    title: '收益率', key: 'pnlPct', width: 96, align: 'right', sorter: (a, b) => (a.pnlPct ?? -Infinity) - (b.pnlPct ?? -Infinity),
+    render: (r) => r.pnlPct === null ? '—' : h('span', { style: { color: pnlColor(r.pnlPct), fontWeight: 600 } }, `${r.pnlPct >= 0 ? '+' : ''}${fmtNum(r.pnlPct)}%`),
+  },
+  {
+    title: '当日盈亏', key: 'dailyPnl', width: 120, align: 'right',
+    sorter: (a, b) => (a.dailyPnl ?? -Infinity) - (b.dailyPnl ?? -Infinity),
+    render: (r) => h('span', { class: 'mono', style: { color: pnlColor(r.dailyPnl) } }, fmtMoney(r.dailyPnl)),
+  },
+  {
+    title: '权重%', key: 'weight', width: 86, align: 'right', sorter: (a, b) => (a.weight ?? -Infinity) - (b.weight ?? -Infinity),
+    render: (r) => h('span', { class: 'mono' }, r.weight === null ? '—' : `${fmtNum(r.weight, 1)}%`),
+  },
+]
+const holdingTotalScrollX = holdingTotalColumns.reduce((s, c: any) => s + (c.width ?? 100), 0)
+
+const holdingAccountColumns: DataTableColumns<HoldingAccountRow> = [
+  { title: '资金账号', key: 'account', width: 140, sorter: (a, b) => a.account.localeCompare(b.account), render: (r) => h('span', { class: 'mono' }, r.account) },
+  { title: '券商', key: 'brokers', minWidth: 130, render: (r) => r.brokers.join('、') },
+  { title: '数量', key: 'quantity', width: 100, align: 'right', sorter: (a, b) => a.quantity - b.quantity, render: (r) => h('span', { class: 'mono' }, fmtNum(r.quantity)) },
+  { title: '平均成本', key: 'avgCost', width: 110, align: 'right', sorter: (a, b) => a.avgCost - b.avgCost, render: (r) => h('span', { class: 'mono' }, fmtNum(r.avgCost, 3)) },
+  { title: '市值', key: 'marketValue', width: 120, align: 'right', sorter: (a, b) => (a.marketValue ?? -Infinity) - (b.marketValue ?? -Infinity), render: (r) => h('span', { class: 'mono' }, fmtMoney(r.marketValue)) },
+  { title: '浮动盈亏', key: 'pnl', width: 120, align: 'right', sorter: (a, b) => (a.pnl ?? -Infinity) - (b.pnl ?? -Infinity), render: (r) => h('span', { class: 'mono', style: { color: pnlColor(r.pnl), fontWeight: 600 } }, fmtMoney(r.pnl)) },
+  { title: '当日盈亏', key: 'dailyPnl', width: 120, align: 'right', sorter: (a, b) => (a.dailyPnl ?? -Infinity) - (b.dailyPnl ?? -Infinity), render: (r) => h('span', { class: 'mono', style: { color: pnlColor(r.dailyPnl) } }, fmtMoney(r.dailyPnl)) },
+]
 
 // ============================================================
 // 筛选（表格展示层过滤，汇总统计始终全量）
@@ -1761,6 +1946,32 @@ watch(activeTab, (tab) => {
               <div v-if="!accountSummaryRows.length" class="history-empty">暂无持仓数据</div>
             </DataPanel>
 
+            <!-- 全部持仓：按标的跨资金账号合并，展示每一只标的 -->
+            <DataPanel title="全部持仓（按标的汇总）">
+              <template #actions>
+                <span class="panel-hint">
+                  {{ holdingTotalTotals.count }} 个标的 · 覆盖 {{ holdingTotalTotals.accountCount }} 个资金账号 ·
+                  当日盈亏
+                  <b class="mono" :style="{ color: pnlColor(holdingTotalTotals.dailyPnl) }">{{ fmtMoney(holdingTotalTotals.dailyPnl) }}</b>
+                </span>
+                <n-button size="small" tertiary :loading="loading" @click="refreshAll">刷新实时价</n-button>
+              </template>
+              <div class="panel-hint" style="margin-bottom: 6px;">
+                同一标的跨资金账号合并为一行；点「账号数」查看每个账号的持仓明细；点带数字的表头可排序
+              </div>
+              <n-data-table
+                :columns="holdingTotalColumns"
+                :data="holdingTotalRows"
+                :row-key="(row: HoldingTotalRow) => row.key"
+                :bordered="false"
+                :single-line="false"
+                size="small"
+                :scroll-x="holdingTotalScrollX"
+                max-height="520"
+              />
+              <div v-if="!holdingTotalRows.length" class="history-empty">暂无持仓数据</div>
+            </DataPanel>
+
             <div class="chart-grid">
               <DataPanel title="资产配置（按品种）">
                 <BaseChart :option="allocationOption" :height="220" />
@@ -2428,6 +2639,37 @@ watch(activeTab, (tab) => {
         <div class="modal-footer">
           <n-button size="small" @click="showImportModal = false">取消</n-button>
           <n-button size="small" type="primary" :loading="importing" @click="submitImport">确认导入</n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- 汇总页：某标的在各资金账号的持仓明细 -->
+    <n-modal
+      v-model:show="showHoldingAccounts"
+      preset="card"
+      :title="holdingAccountsRow ? `${holdingAccountsRow.name}（${holdingAccountsRow.code}）· 持仓账号` : '持仓账号'"
+      style="width: 820px; max-width: 94vw;"
+      :bordered="false"
+    >
+      <div v-if="holdingAccountsRow" class="history-summary">
+        共 <b>{{ holdingAccountsRow.accountCount }}</b> 个资金账号持有，合计
+        <b class="mono">{{ fmtNum(holdingAccountsRow.quantity) }}</b> 股/份，总市值
+        <b class="mono">{{ fmtMoney(holdingAccountsRow.marketValue) }}</b>，当日盈亏
+        <b class="mono" :style="{ color: pnlColor(holdingAccountsRow.dailyPnl) }">{{ fmtMoney(holdingAccountsRow.dailyPnl) }}</b>
+      </div>
+      <n-data-table
+        :columns="holdingAccountColumns"
+        :data="holdingAccountsRow?.accounts ?? []"
+        :row-key="(row: HoldingAccountRow) => row.account"
+        :bordered="false"
+        :single-line="false"
+        size="small"
+        :scroll-x="820"
+        max-height="460"
+      />
+      <template #footer>
+        <div class="modal-footer">
+          <n-button size="small" type="primary" @click="showHoldingAccounts = false">关闭</n-button>
         </div>
       </template>
     </n-modal>

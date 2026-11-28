@@ -522,8 +522,12 @@ export const api = {
   // ============================================================
   // 持仓分析（HoldingsAnalysis）
   // ============================================================
-  getHoldings: (type?: string, broker?: string, account?: string, brokerAccount?: string) =>
-    request<HoldingsView>('/api/v1/holdings', { type, broker, account, broker_account: brokerAccount }),
+  // forceRefresh=true 时后端跳过 30s 行情缓存，强制向数据网关取实时价
+  getHoldings: (type?: string, broker?: string, account?: string, brokerAccount?: string, forceRefresh?: boolean) =>
+    request<HoldingsView>('/api/v1/holdings', {
+      type, broker, account, broker_account: brokerAccount,
+      refresh: forceRefresh ? 1 : undefined,
+    }),
 
   // ---- 外部上传数据（按资金账号；页面带 JWT，外部程序可用 username 预检）----
   getExternalOverview: () =>
